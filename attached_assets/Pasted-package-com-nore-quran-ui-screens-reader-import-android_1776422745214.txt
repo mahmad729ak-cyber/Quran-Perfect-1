@@ -1,0 +1,129 @@
+package com.nore.quran.ui.screens.reader
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.nore.quran.data.model.Ayah
+import com.nore.quran.data.remote.QuranApiService
+import com.nore.quran.data.repository.QuranRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+sealed class AyahState {
+    object Loading : AyahState()
+    data class Success(val ayahs: List<Ayah>) : AyahState()
+    data class Offline(val ayahs: List<Ayah>, val isSyncing: Boolean = false) : AyahState()
+    data class Error(val message: String) : AyahState()
+}
+
+// Para boundaries — each entry: (startSurah, startAyah, endSurah, endAyah)
+data class ParaBoundary(val startSurah: Int, val startAyah: Int, val endSurah: Int, val endAyah: Int)
+
+val PARA_BOUNDARIES = listOf(
+    ParaBoundary(1, 1, 2, 141),   // Para 1
+    ParaBoundary(2, 142, 2, 252), // Para 2
+    ParaBoundary(2, 253, 3, 92),  // Para 3
+    ParaBoundary(3, 93, 4, 23),   // Para 4
+    ParaBoundary(4, 24, 4, 147),  // Para 5
+    ParaBoundary(4, 148, 5, 81),  // Para 6
+    ParaBoundary(5, 82, 6, 110),  // Para 7
+    ParaBoundary(6, 111, 7, 87),  // Para 8
+    ParaBoundary(7, 88, 8, 40),   // Para 9
+    ParaBoundary(8, 41, 9, 92),   // Para 10
+    ParaBoundary(9, 93, 11, 5),   // Para 11
+    ParaBoundary(11, 6, 12, 52),  // Para 12
+    ParaBoundary(12, 53, 14, 52), // Para 13
+    ParaBoundary(15, 1, 16, 128), // Para 14
+    ParaBoundary(17, 1, 18, 74),  // Para 15
+    ParaBoundary(18, 75, 20, 135),// Para 16
+    ParaBoundary(21, 1, 22, 78),  // Para 17
+    ParaBoundary(23, 1, 25, 20),  // Para 18
+    ParaBoundary(25, 21, 27, 55), // Para 19
+    ParaBoundary(27, 56, 29, 45), // Para 20
+    ParaBoundary(29, 46, 33, 30), // Para 21
+    ParaBoundary(33, 31, 36, 27), // Para 22
+    ParaBoundary(36, 28, 39, 31), // Para 23
+    ParaBoundary(39, 32, 41, 46), // Para 24
+    ParaBoundary(41, 47, 45, 37), // Para 25
+    ParaBoundary(46, 1, 51, 30),  // Para 26
+    ParaBoundary(51, 31, 57, 29), // Para 27
+    ParaBoundary(58, 1, 66, 12),  // Para 28
+    ParaBoundary(67, 1, 77, 50),  // Para 29
+    ParaBoundary(78, 1, 114, 6)   // Para 30
+)
+
+class ReaderViewModel : ViewModel() {
+    private val _ayahState = MutableStateFlow<AyahState>(AyahState.Loading)
+    val ayahState: StateFlow<AyahState> = _ayahState
+
+    // Stores surah name for each surahNumber — used to show surah headers in para mode
+    private val _surahNames = MutableStateFlow<Map<Int, String>>(emptyMap())
+    val surahNames: StateFlow<Map<Int, String>> = _surahNames
+
+    /**
+     * Load a single surah — purely from offline JSON, no API call.
+     */
+    fun loadSurah(surahNumber: Int) {
+        viewModelScope.launch {
+            _ayahState.value = AyahState.Loading
+            val offline = QuranRepository.getAyahsForSurah(surahNumber)
+            if (offline.isNotEmpty()) {
+                _ayahState.value = AyahState.Offline(offline, isSyncing = false)
+            } else {
+                _ayahState.value = AyahState.Error("Surah data not available. Please restart the app.")
+            }
+        }
+    }
+
+    /**
+     * Load ONLY the ayahs belonging to the given para.
+     * Spans multiple surahs, filters to exact boundary ayahs.
+     * Each Ayah retains its surahNumber for grouping/header display.
+     * Purely offline — no API calls.
+     */
+    fun loadPara(paraNumber: Int) {
+        if (paraNumber < 1 || paraNumber > 30) return
+        val boundary = PARA_BOUNDARIES[paraNumber - 1]
+
+        viewModelScope.launch {
+            _ayahState.value = AyahState.Loading
+            val surahRange = boundary.startSurah..boundary.endSurah
+            val nameMap = mutableMapOf<Int, String>()
+
+            fun filterAyahs(ayahs: List<Ayah>, surahNum: Int): List<Ayah> = ayahs.filter { ayah ->
+                when {
+                    surahNum == boundary.startSurah && surahNum == boundary.endSurah ->
+                        ayah.number in boundary.startAyah..boundary.endAyah
+                    surahNum == boundary.startSurah -> ayah.number >= boundary.startAyah
+                    surahNum == boundary.endSurah -> ayah.number <= boundary.endAyah
+                    else -> true
+                }
+            }
+
+            val allAyahs = mutableListOf<Ayah>()
+            for (surahNum in surahRange) {
+                val info = QuranRepository.getSurah(surahNum)
+                if (info != null) nameMap[surahNum] = info.nameEnglish
+                allAyahs.addAll(filterAyahs(QuranRepository.getAyahsForSurah(surahNum), surahNum))
+            }
+            _surahNames.value = nameMap
+
+            if (allAyahs.isNotEmpty()) {
+                _ayahState.value = AyahState.Offline(allAyahs, isSyncing = false)
+            } else {
+                _ayahState.value = AyahState.Error("Para data not available. Please restart the app.")
+            }
+        }
+    }
+
+    fun getAudioUrl(surahNumber: Int, ayahNumber: Int) = QuranApiService.getSudaisAudioUrl(surahNumber, ayahNumber)
+    fun getSurahAudioUrl(surahNumber: Int) = QuranApiService.getSurahAudioUrl(surahNumber)
+
+    class Factory : ViewModelProvider.Factory {
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            @Suppress("UNCHECKED_CAST")
+            return ReaderViewModel() as T
+        }
+    }
+}
